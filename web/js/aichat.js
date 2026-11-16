@@ -1,13 +1,14 @@
 // AI 英文導師對話模組 (Gemini API 驅動)
-// 支援 ChatGPT 風格介面、對話難度調整、NPC 探索交談遊戲模式 (隨機 3~5 項情報)、即時語法糾錯、語音辨識 (2秒靜音自動送出/自動標點) 與性別匹配朗讀
+// 支援 ChatGPT 風格介面、對話難度調整、NPC 探索交談遊戲模式 (隨機 3~5 項情報)、即時語法糾錯、語音辨識 (自動斷句標點/去重) 與對話記憶持久化
 
-import { APP_VERSION } from './version.js';
+import { APP_VERSION } from './version.js?v=2.8.3';
 
 const STORAGE_KEY_API_KEY = 'englishtest_gemini_api_key';
 const STORAGE_KEY_MODEL = 'englishtest_gemini_model';
 const STORAGE_KEY_TOPIC = 'englishtest_gemini_topic';
 const STORAGE_KEY_DIFFICULTY = 'englishtest_gemini_difficulty';
 const STORAGE_KEY_VOICE_AUTO = 'englishtest_gemini_voice_auto';
+const STORAGE_KEY_CHAT_SESSION = 'englishtest_aichat_session_v1';
 
 const DEFAULT_API_KEY = '';
 const DEFAULT_MODEL = 'gemini-3.8-flash';
@@ -29,8 +30,8 @@ export const DIFFICULTY_LEVELS = {
 - Use VERY SHORT, SIMPLE sentences (max 10-15 words per sentence).
 - Limit vocabulary to common daily words (CEFR A1/A2). Avoid complex idioms, advanced slang, or long subordinate clauses.
 - Keep responses friendly, warm, and brief (only 1 to 2 short sentences total).
-- Ask only ONE very simple question so the user can easily reply with a few words.
-- In grammar corrections: be very gentle. Only correct basic mistakes, and suggest very simple 3-5 word native alternatives.`
+- Ask only ONE simple follow-up question that naturally continues the current topic (NEVER repeat generic opener questions like "How was your day?" or "What is your name?" if already asked).
+- In grammar corrections: be very gentle. Only correct genuine grammar/word mistakes, NEVER punctuation or casual spoken fragments.`
   },
   intermediate: {
     name: '中級實用',
@@ -38,14 +39,14 @@ export const DIFFICULTY_LEVELS = {
     prompt: `Level: INTERMEDIATE (B1-B2).
 - Speak naturally like a native speaker in everyday life.
 - Sentences can be normal length with standard conversational phrases.
-- Keep response around 2 to 3 sentences, followed by one engaging follow-up question.`
+- Keep response around 2 to 3 sentences, followed by one engaging follow-up question that builds on what the user just said.`
   },
   advanced: {
     name: '高級進階',
     speechRate: 1.0,
     prompt: `Level: ADVANCED (C1-C2).
 - Use rich, precise vocabulary, natural idioms, and authentic phrasal verbs.
-- Challenge the user with in-depth questions and nuanced grammar/phrasing corrections.`
+- Challenge the user with in-depth questions and nuanced phrasing suggestions.`
   }
 };
 
@@ -270,6 +271,7 @@ export class AiChatPractice {
 
     this.els.clearBtn?.addEventListener('click', () => {
       if (confirm('確定要清空當前對話紀錄嗎？')) {
+        this.clearChatSession();
         this.messages = [];
         this.renderMessages();
         this.sendGreeting();
@@ -279,6 +281,7 @@ export class AiChatPractice {
     this.els.difficultySelect?.addEventListener('change', (e) => {
       this.difficulty = e.target.value;
       localStorage.setItem(STORAGE_KEY_DIFFICULTY, this.difficulty);
+      this.clearChatSession();
       this.messages = [];
       this.renderMessages();
       this.sendGreeting();
@@ -287,12 +290,14 @@ export class AiChatPractice {
     this.els.topicSelect?.addEventListener('change', (e) => {
       this.currentTopic = e.target.value;
       localStorage.setItem(STORAGE_KEY_TOPIC, this.currentTopic);
+      this.clearChatSession();
       this.messages = [];
       this.renderMessages();
       this.sendGreeting();
     });
 
     this.els.npcNextBtn?.addEventListener('click', () => {
+      this.clearChatSession();
       this.pickRandomNpc();
       this.messages = [];
       this.renderMessages();
@@ -313,6 +318,52 @@ export class AiChatPractice {
     });
 
     this.els.micBtn?.addEventListener('click', () => this.toggleSpeechRecognition());
+  }
+
+  saveChatSession() {
+    try {
+      const cleanMessages = this.messages.filter(m => !m.isLoading && !m.isError).slice(-50);
+      const payload = {
+        topic: this.currentTopic,
+        difficulty: this.difficulty,
+        currentNpc: this.currentNpc,
+        npcSlots: this.npcSlots,
+        messages: cleanMessages,
+        updatedAt: Date.now()
+      };
+      localStorage.setItem(STORAGE_KEY_CHAT_SESSION, JSON.stringify(payload));
+    } catch (e) {
+      console.warn('Failed to save chat session:', e);
+    }
+  }
+
+  loadChatSession() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY_CHAT_SESSION);
+      if (!raw) return false;
+      const data = JSON.parse(raw);
+      if (!data || data.topic !== this.currentTopic || data.difficulty !== this.difficulty) {
+        return false;
+      }
+      if (!Array.isArray(data.messages) || data.messages.length === 0) {
+        return false;
+      }
+      if (this.currentTopic === 'npc_mystery') {
+        if (!data.currentNpc || !Array.isArray(data.npcSlots)) return false;
+        this.currentNpc = data.currentNpc;
+        this.npcSlots = data.npcSlots;
+      }
+      this.messages = data.messages;
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  clearChatSession() {
+    try {
+      localStorage.removeItem(STORAGE_KEY_CHAT_SESSION);
+    } catch (e) {}
   }
 
   getVoiceGender() {
@@ -413,6 +464,56 @@ export class AiChatPractice {
     return str.trim();
   }
 
+  applySpokenPunctuation(text) {
+    if (!text) return '';
+    let s = text.trim();
+
+    // 1. 句首常見回應詞/招呼語後方自動補逗號（如 "Okay good night" -> "Okay, good night"、"Yes I am" -> "Yes, I am"）
+    s = s.replace(/^(yes|no|yeah|yep|nope|okay|ok|well|oh|ah|sure|actually|honestly|anyway|hello|hi|hey)\s+(?=[a-zA-Z])/i, (match, word) => {
+      return `${word.charAt(0).toUpperCase() + word.slice(1).toLowerCase()}, `;
+    });
+
+    // 2. 常見問候/道別/感謝後方若直接連著下一句，自動補句號分句
+    // 例如: "Okay, good night see you tomorrow" -> "Okay, good night. See you tomorrow"
+    // 例如: "I am fine thank you" -> "I am fine, thank you"
+    s = s.replace(/\b([a-zA-Z']+)[ \t]+(thank you|thanks a lot|thanks)\b/gi, (m, prev, thx) => {
+      if (/^(and|but|so|to|say|said|,|\.)$/i.test(prev)) return m;
+      return `${prev}, ${thx.toLowerCase()}`;
+    });
+
+    s = s.replace(/\b(good morning|good afternoon|good evening|good night|nice to meet you|glad to meet you|thank you(?: very much| so much)?|thanks a lot|thanks|see you(?: tomorrow| later| soon)?)\s+(?=(?:see you|have a|how |what |where |when |why |who |do you|are you|can you|could you|will you|would you|i |i'm |i've |i'll |i'd |my |it |it's |we |let's ))/gi, (match, phrase) => {
+      return `${phrase}. `;
+    });
+
+    // 3. 前半句陳述 + 後半句反問（如 "I am fine how are you" -> "I am fine. How are you"）
+    s = s.replace(/\b([a-zA-Z']+)\s+(how about you|what about you|and you|how are you(?: doing| today)?|how is your day|how's your day|what is your [\w\s]+|what's your [\w\s]+|what do you [\w\s]+|where do you [\w\s]+|where are you [\w\s]+|do you like [\w\s]+|do you have [\w\s]+)$/i, (match, prevWord, questionPart) => {
+      if (/^(and|or|but|because|if|when|that|know|ask|asked|tell|told|wonder|see)$/i.test(prevWord)) {
+        return match;
+      }
+      const capQuestion = questionPart.charAt(0).toUpperCase() + questionPart.slice(1);
+      return `${prevWord}. ${capQuestion}`;
+    });
+
+    // 4. 確保句號、問號、驚嘆號後方的首字皆大寫
+    s = s.replace(/([.?!]\s+)([a-z])/g, (m, sep, ch) => sep + ch.toUpperCase());
+
+    // 5. 依據最後一個子句的語氣，自動補齊結尾 . 或 ?
+    if (!/[.?!]$/.test(s)) {
+      const clauses = s.split(/[.?!]+\s*/).filter(Boolean);
+      const lastClause = (clauses[clauses.length - 1] || s).trim();
+      // 去掉句首語氣詞 (如 "Okay, ", "Yes, ", "And ", "So ") 再判斷是否為疑問句
+      const coreClause = lastClause.replace(/^(?:yes|no|yeah|yep|nope|okay|ok|well|oh|ah|sure|actually|honestly|anyway|hello|hi|hey|and|but|so|or|by the way)[,\s]+/i, '').trim();
+
+      const isQuestion =
+        /^(what|where|when|why|who|whom|whose|which|how|what's|where's|when's|who's|how's|is|are|am|was|were|do|does|did|can|could|would|will|should|may|might|have|has|had|aren't|isn't|don't|doesn't|didn't|can't|won't|haven't|hasn't|wouldn't|couldn't|shouldn't)\b/i.test(coreClause) ||
+        /\b(how about you|what about you|and you|right|is it|isn't it|are you|aren't you|do you|don't you|did you|didn't you|can you|could you|will you|would you|or not)\s*$/i.test(coreClause);
+
+      s += isQuestion ? '?' : '.';
+    }
+
+    return s;
+  }
+
   formatSpeechTranscript(rawText, finalize = false) {
     if (!rawText) return '';
     let text = rawText.trim().replace(/\s+/g, ' ');
@@ -423,25 +524,92 @@ export class AiChatPractice {
     // 1. 首字大寫
     text = text.charAt(0).toUpperCase() + text.slice(1);
 
-    // 2. 修正常見單字與縮寫（例如大寫 I 與常用縮寫）
+    // 2. 修正常見單字與語音未帶撇號的縮寫
     text = text.replace(/\bi\b/g, 'I');
-    text = text.replace(/\bi'm\b/gi, "I'm");
-    text = text.replace(/\bi've\b/gi, "I've");
-    text = text.replace(/\bi'll\b/gi, "I'll");
-    text = text.replace(/\bi'd\b/gi, "I'd");
+    text = text.replace(/\bi'?m\b/gi, "I'm");
+    text = text.replace(/\bi'?ve\b/gi, "I've");
+    text = text.replace(/\bi'?ll\b/gi, "I'll");
+    text = text.replace(/\bi'?d\b/gi, "I'd");
+    text = text.replace(/\bdont\b/gi, "don't");
+    text = text.replace(/\bdoesnt\b/gi, "doesn't");
+    text = text.replace(/\bdidnt\b/gi, "didn't");
+    text = text.replace(/\bcant\b/gi, "can't");
+    text = text.replace(/\bwont\b/gi, "won't");
+    text = text.replace(/\bisnt\b/gi, "isn't");
+    text = text.replace(/\barent\b/gi, "aren't");
+    text = text.replace(/\bwasnt\b/gi, "wasn't");
+    text = text.replace(/\bwerent\b/gi, "weren't");
+    text = text.replace(/\bhavent\b/gi, "haven't");
+    text = text.replace(/\bhasnt\b/gi, "hasn't");
+    text = text.replace(/\bwouldnt\b/gi, "wouldn't");
+    text = text.replace(/\bcouldnt\b/gi, "couldn't");
+    text = text.replace(/\bshouldnt\b/gi, "shouldn't");
+    text = text.replace(/\bwhats\b/gi, "what's");
+    text = text.replace(/\bthats\b/gi, "that's");
+    text = text.replace(/\blets\b/gi, "let's");
 
     if (!finalize) {
       return text;
     }
 
-    // 3. 自動依文意與語氣補齊結尾標點符號（問句補 ?，陳述句補 .）
-    if (!/[.?!]$/.test(text)) {
-      const isQuestion = /^(what|where|when|why|who|whom|whose|which|how|is|are|am|was|were|do|does|did|can|could|would|will|should|may|might|have|has|had|aren't|isn't|don't|doesn't|didn't|can't|won't)\b/i.test(text) ||
-                         /,\s*(right|is it|isn't it|are you|aren't you|do you|don't you|can you|could you)\s*$/i.test(text);
-      text += isQuestion ? '?' : '.';
+    // 3. 語音完成時：自動進行口語智慧斷句與標點符號補齊
+    return this.applySpokenPunctuation(text);
+  }
+
+  normalizeWordsForComparison(str) {
+    if (!str) return '';
+    return str
+      .toLowerCase()
+      .replace(/\bok\b/g, 'okay')
+      .replace(/\bi'm\b/g, 'i am')
+      .replace(/\byou're\b/g, 'you are')
+      .replace(/\bwe're\b/g, 'we are')
+      .replace(/\bthey're\b/g, 'they are')
+      .replace(/\bhe's\b/g, 'he is')
+      .replace(/\bshe's\b/g, 'she is')
+      .replace(/\bit's\b/g, 'it is')
+      .replace(/\bthat's\b/g, 'that is')
+      .replace(/\bwhat's\b/g, 'what is')
+      .replace(/\bwhere's\b/g, 'where is')
+      .replace(/\bhow's\b/g, 'how is')
+      .replace(/\blet's\b/g, 'let us')
+      .replace(/\bi've\b/g, 'i have')
+      .replace(/\bi'll\b/g, 'i will')
+      .replace(/\bi'd\b/g, 'i would')
+      .replace(/\bdon't\b/g, 'do not')
+      .replace(/\bdoesn't\b/g, 'does not')
+      .replace(/\bdidn't\b/g, 'did not')
+      .replace(/\bcan't\b/g, 'cannot')
+      .replace(/\bcannot\b/g, 'can not')
+      .replace(/\bwon't\b/g, 'will not')
+      .replace(/\bisn't\b/g, 'is not')
+      .replace(/\baren't\b/g, 'are not')
+      .replace(/\bwasn't\b/g, 'was not')
+      .replace(/\bweren't\b/g, 'were not')
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  isTrivialGrammarIssue(userText, grammar) {
+    if (!grammar || !grammar.hasIssue || !grammar.improved) return true;
+
+    const normUser = this.normalizeWordsForComparison(userText);
+    const normOrig = this.normalizeWordsForComparison(grammar.userOriginal || userText);
+    const normImproved = this.normalizeWordsForComparison(grammar.improved);
+
+    // 若去除標點符號、大小寫與縮寫差異後，單字序列完全相同，代表 AI 只是挑剔標點符號或斷句
+    if (normImproved === normUser || normImproved === normOrig) {
+      return true;
     }
 
-    return text;
+    // 若中文解釋只提到標點符號、逗號、句號、問號、大小寫，也直接過濾
+    const exp = (grammar.explanationZh || '').trim();
+    if (exp && /標點|逗號|句號|問號|驚嘆號|分號|大寫|大小寫/.test(exp) && !/時態|動詞|介係詞|單字|詞性|拼寫|複數|冠詞/.test(exp)) {
+      return true;
+    }
+
+    return false;
   }
 
   isProgressiveRevision(prevClean, currClean) {
@@ -683,6 +851,16 @@ export class AiChatPractice {
   }
 
   start() {
+    // 若記憶體中尚無訊息，優先從 localStorage 還原上次未清空的對話紀錄
+    if (this.messages.length === 0) {
+      const restored = this.loadChatSession();
+      if (restored) {
+        this.renderNpcDossier();
+        this.renderMessages();
+        return;
+      }
+    }
+
     if (this.currentTopic === 'npc_mystery' && !this.currentNpc) {
       this.pickRandomNpc();
     }
@@ -752,6 +930,7 @@ export class AiChatPractice {
       role: 'model',
       text: greeting
     });
+    this.saveChatSession();
     this.renderMessages();
     if (this.autoSpeak) {
       this.speakText(greeting, this.getVoiceGender());
@@ -763,7 +942,7 @@ export class AiChatPractice {
     let text = (this.els.input?.value || '').trim();
     if (!text) return;
 
-    // 自動補齊首字大寫與標點符號
+    // 自動補齊首字大寫、子句斷句與標點符號
     text = this.formatSpeechTranscript(text, true);
 
     if (!this.apiKey) {
@@ -775,11 +954,12 @@ export class AiChatPractice {
     this.els.input.value = '';
     this.stopSpeechRecognition();
 
-    // 1. 加入使用者訊息
+    // 1. 加入使用者訊息並保存
     this.messages.push({
       role: 'user',
       text: text
     });
+    this.saveChatSession();
     this.renderMessages();
 
     // 2. 顯示等待骨架
@@ -817,6 +997,7 @@ export class AiChatPractice {
         text: responseData.reply,
         grammar: responseData.grammar
       });
+      this.saveChatSession();
       this.renderMessages();
 
       if (this.autoSpeak && responseData.reply) {
@@ -827,7 +1008,8 @@ export class AiChatPractice {
       console.error('Gemini API call failed:', err);
       this.messages.push({
         role: 'model',
-        text: `⚠️ 回應失敗：${err.message || '連線錯誤'}。\n請點右上角 ⚙️ 檢查您的 Gemini API Key 是否正確。`
+        text: `⚠️ 回應失敗：${err.message || '連線錯誤'}。\n請點右上角 ⚙️ 檢查您的 Gemini API Key 是否正確。`,
+        isError: true
       });
       this.renderMessages();
     } finally {
@@ -843,9 +1025,75 @@ export class AiChatPractice {
     }
   }
 
+  buildGeminiContents() {
+    const validMsgs = this.messages.filter(m => !m.isLoading && !m.isError && m.text);
+    // 保留最多 40 則訊息（若超過 40 則，永遠保留開頭前 4 則介紹與問候 + 最近 36 則訊息）
+    const selected = validMsgs.length > 40
+      ? [...validMsgs.slice(0, 4), ...validMsgs.slice(-36)]
+      : validMsgs;
+
+    const contents = [];
+    for (const m of selected) {
+      const role = m.role === 'user' ? 'user' : 'model';
+      // Gemini multi-turn API 要求第一筆必須是 user，若第一筆是 AI 的開場白，先補一個引導 user turn
+      if (contents.length === 0 && role === 'model') {
+        contents.push({
+          role: 'user',
+          parts: [{ text: '(Start conversation and greet me in character)' }]
+        });
+      }
+      // 若連續兩筆同 role，合併在同一筆以符合 Gemini API 嚴格交替規範
+      if (contents.length > 0 && contents[contents.length - 1].role === role) {
+        contents[contents.length - 1].parts[0].text += `\n${m.text}`;
+      } else {
+        contents.push({
+          role,
+          parts: [{ text: m.text }]
+        });
+      }
+    }
+
+    return contents;
+  }
+
+  buildConversationMemoryNote() {
+    const validMsgs = this.messages.filter(m => !m.isLoading && !m.isError && m.text);
+    if (validMsgs.length <= 2) return '';
+
+    const askedByAi = validMsgs
+      .filter(m => m.role === 'model')
+      .map(m => m.text)
+      .slice(0, -1); // 歷史 AI 回應
+
+    const userShared = validMsgs
+      .filter(m => m.role === 'user')
+      .slice(0, -1) // 扣除最新這一句以外的歷史使用者發言
+      .map(m => m.text);
+
+    if (askedByAi.length === 0 && userShared.length === 0) return '';
+
+    return `
+CONVERSATION MEMORY & CONTINUITY (CRITICAL - DO NOT REPEAT QUESTIONS):
+- You are already in the middle of an ongoing conversation (${Math.floor(validMsgs.length / 2)} turns completed).
+- Questions/statements you ALREADY said earlier (DO NOT ask these again):
+${askedByAi.slice(-8).map((q, i) => `  ${i + 1}. "${q}"`).join('\n')}
+${userShared.length > 0 ? `- Facts/messages the user ALREADY told you earlier:\n${userShared.slice(-8).map((u, i) => `  ${i + 1}. "${u}"`).join('\n')}` : ''}
+- STRICT ANTI-REPETITION RULE: NEVER re-ask "How are you?", "How was your day?", "How's your day going?", "What is your name?", or any question you already asked above! Always remember what the user told you and move the conversation forward naturally.`;
+  }
+
   async callGeminiApi(userMessage) {
     const topic = CHAT_TOPICS.find(t => t.id === this.currentTopic) || CHAT_TOPICS[0];
     const diffConfig = DIFFICULTY_LEVELS[this.difficulty] || DIFFICULTY_LEVELS.beginner;
+    const memoryNote = this.buildConversationMemoryNote();
+
+    const speechGrammarRules = `
+SPEECH-TO-TEXT GRAMMAR CORRECTION RULES (CRITICAL):
+- The user is speaking through a microphone (Speech-to-Text voice recognition).
+- Voice input naturally lacks commas, periods, question marks, exclamation marks, hyphens, apostrophes, or proper capitalization.
+- NEVER flag or correct punctuation (missing commas, periods, question marks, run-on clauses without commas/periods), capitalization, or contractions!
+- NEVER flag natural casual spoken fragments (e.g. "Just feeling tired", "Pretty good", "Not much", "Okay good night see you tomorrow").
+- Set "hasIssue": true ONLY if there is an actual spoken English mistake (wrong verb tense, wrong vocabulary word, broken word order, or wrong preposition).
+- If the words themselves sound natural when spoken aloud, you MUST set "hasIssue": false and "grammar": null!`;
 
     let systemPrompt = '';
 
@@ -867,21 +1115,23 @@ CONVERSATION STYLE & CORE RULES:
    - NEVER say "Can you guess what I do?", "Guess my hobby!", or "Ask me about my secrets!". Keep the conversation completely natural, genuine, and organic.
 2. ORGANIC INFORMATION SHARING:
    - Only mention your job, hobbies, pet, or favorites when the user asks about them or when it naturally connects to what you are talking about.
-   - If the user asks directly (e.g. "What do you do for work?", "Do you have any pets?", "What music do you listen to?"), answer truthfully and cheerfully in your own voice, then bounce a question back to the user to keep the conversation flowing.
+   - If the user asks directly (e.g. "What do you do for work?", "Do you have any pets?", "What music do you listen to?"), answer truthfully and cheerfully in your own voice, then bounce a relevant follow-up question back to the user.
 3. BACKGROUND DISCOVERY MECHANIC:
    - When the user asks about, discusses, or mentions a topic that matches any of your still-hidden secret items, answer naturally and include that item's key in the JSON "unlockedKeys" array.
    - If the user hasn't asked or touched upon any secret items in this turn, simply chat naturally and return "unlockedKeys": [].
 4. STRICT DIFFICULTY LEVEL INSTRUCTIONS:
 ${diffConfig.prompt}
+${memoryNote}
+${speechGrammarRules}
 5. You MUST return your answer STRICTLY as a valid JSON object without markdown fences, with this structure:
 {
-  "reply": "Your conversational English reply (warm, authentic small talk, appropriate for the level).",
-  "unlockedKeys": ["key1"], // Secret keys unlocked in this turn from [${this.npcSlots.map(s => `\"${s.key}\"`).join(', ')}]. If none, return [].
+  "reply": "Your conversational English reply (warm, authentic small talk, continuing the conversation without repeating past questions).",
+  "unlockedKeys": ["key1"], // Secret keys unlocked in this turn from [${this.npcSlots.map(s => `"${s.key}"`).join(', ')}]. If none, return [].
   "grammar": {
     "hasIssue": true/false,
-    "userOriginal": "user sentence with error or null",
+    "userOriginal": "user sentence with spoken grammar error or null",
     "improved": "natural simple English or null",
-    "explanationZh": "繁體中文簡要說明 or null"
+    "explanationZh": "繁體中文簡要說明 (切勿挑剔標點符號與大小寫) or null"
   }
 }`;
     } else {
@@ -890,26 +1140,25 @@ Role context: You are roleplaying as ${topic.prompt}.
 
 STRICT DIFFICULTY LEVEL INSTRUCTIONS:
 ${diffConfig.prompt}
+${memoryNote}
+${speechGrammarRules}
 
 Core Conversation Rules:
-1. Always respond in English appropriate for the chosen difficulty level.
-2. Review the user's latest English message for grammar mistakes, awkward phrasing, or typos.
+1. Always respond in English appropriate for the chosen difficulty level and stay in character.
+2. Review the user's latest English message ONLY for genuine spoken grammar or word choice mistakes (NEVER punctuation or capitalization).
 3. Output your answer STRICTLY as a valid JSON object without markdown code blocks:
 {
-  "reply": "Your English reply in the roleplay context according to the difficulty level.",
+  "reply": "Your English reply in the roleplay context, remembering the full conversation history and never repeating already-asked questions.",
   "grammar": {
     "hasIssue": true/false,
-    "userOriginal": "the user sentence with mistakes or null if perfect",
+    "userOriginal": "the user sentence with spoken grammar mistakes or null if natural",
     "improved": "natural native English version (simple and appropriate for this level) or null",
-    "explanationZh": "繁體中文簡要說明 or null"
+    "explanationZh": "繁體中文簡要說明 (切勿挑剔標點符號與大小寫) or null"
   }
 }`;
     }
 
-    const recentHistory = this.messages.slice(-8).filter(m => !m.isLoading).map(m => ({
-      role: m.role === 'user' ? 'user' : 'model',
-      parts: [{ text: m.text }]
-    }));
+    const recentHistory = this.buildGeminiContents();
 
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(this.modelName)}:generateContent?key=${encodeURIComponent(this.apiKey)}`;
 
@@ -946,10 +1195,14 @@ Core Conversation Rules:
     try {
       const cleaned = candidateText.replace(/^```json/i, '').replace(/^```/i, '').replace(/```$/i, '').trim();
       const parsed = JSON.parse(cleaned);
+      const validGrammar = !this.isTrivialGrammarIssue(userMessage, parsed.grammar)
+        ? parsed.grammar
+        : null;
+
       return {
         reply: parsed.reply || candidateText,
         unlockedKeys: parsed.unlockedKeys || [],
-        grammar: parsed.grammar?.hasIssue ? parsed.grammar : null
+        grammar: validGrammar
       };
     } catch (e) {
       return {
