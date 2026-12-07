@@ -1855,6 +1855,46 @@ button {
   border-bottom-right-radius: 4px;
 }
 
+.aichat-msg-user .aichat-bubble.transcribing {
+  background: #3b82f6;
+  opacity: 0.9;
+  font-style: italic;
+}
+
+.aichat-user-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.aichat-correct-btn {
+  padding: 3px 10px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  border: 1px solid #cbd5e1;
+  border-radius: 12px;
+  background: #ffffff;
+  color: #475569;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.aichat-correct-btn:hover:not(:disabled) {
+  background: #fef3c7;
+  border-color: #f59e0b;
+  color: #92400e;
+}
+
+.aichat-correct-btn.checked {
+  background: #f8fafc;
+  color: #64748b;
+}
+
+.aichat-correct-btn:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
 .aichat-msg-model .aichat-bubble {
   background: #ffffff;
   color: #1e293b;
@@ -1889,6 +1929,34 @@ button {
   color: #92400e;
   box-shadow: 0 2px 6px rgba(245, 158, 11, 0.08);
   animation: slideDown 0.3s ease-out;
+}
+
+.aichat-grammar-card.perfect {
+  background: #f0fdf4;
+  border-color: #bbf7d0;
+  color: #166534;
+  padding: 8px 12px;
+}
+
+.aichat-grammar-card.error {
+  background: #fef2f2;
+  border-color: #fecaca;
+  color: #991b1b;
+  padding: 8px 12px;
+}
+
+.grammar-perfect-text,
+.grammar-error-text {
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+
+.aichat-grammar-play-btn {
+  margin-top: 0;
+  margin-left: 6px;
+  padding: 2px 7px;
+  font-size: 0.75rem;
+  vertical-align: middle;
 }
 
 .grammar-title {
@@ -2000,6 +2068,28 @@ button {
   justify-content: center;
   cursor: pointer;
   transition: all 0.15s ease;
+}
+
+.aichat-btn-mic-cancel {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #64748b;
+  font-size: 0.9rem;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.aichat-btn-mic-cancel:hover {
+  background: #fee2e2;
+  border-color: #ef4444;
+  color: #dc2626;
 }
 
 .aichat-btn-mic:hover {

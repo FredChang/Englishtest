@@ -1,7 +1,7 @@
 // AI 英文導師對話模組 (Gemini API 驅動)
-// 支援 ChatGPT 風格介面、對話難度調整、NPC 探索交談遊戲模式 (隨機 3~5 項情報)、即時語法糾錯、語音辨識 (自動斷句標點/去重) 與對話記憶持久化
+// 支援 ChatGPT 風格介面、對話難度調整、NPC 探索交談遊戲模式 (隨機 3~5 項情報)、Gemini 原音高精度語音辨識、按需語法糾錯按鈕與對話記憶持久化
 
-import { APP_VERSION } from './version.js?v=2.8.3';
+import { APP_VERSION } from './version.js?v=2.9.0';
 
 const STORAGE_KEY_API_KEY = 'englishtest_gemini_api_key';
 const STORAGE_KEY_MODEL = 'englishtest_gemini_model';
@@ -30,8 +30,7 @@ export const DIFFICULTY_LEVELS = {
 - Use VERY SHORT, SIMPLE sentences (max 10-15 words per sentence).
 - Limit vocabulary to common daily words (CEFR A1/A2). Avoid complex idioms, advanced slang, or long subordinate clauses.
 - Keep responses friendly, warm, and brief (only 1 to 2 short sentences total).
-- Ask only ONE simple follow-up question that naturally continues the current topic (NEVER repeat generic opener questions like "How was your day?" or "What is your name?" if already asked).
-- In grammar corrections: be very gentle. Only correct genuine grammar/word mistakes, NEVER punctuation or casual spoken fragments.`
+- Ask only ONE simple follow-up question that naturally continues the current topic (NEVER repeat generic opener questions like "How was your day?" or "What is your name?" if already asked).`
   },
   intermediate: {
     name: '中級實用',
@@ -46,7 +45,7 @@ export const DIFFICULTY_LEVELS = {
     speechRate: 1.0,
     prompt: `Level: ADVANCED (C1-C2).
 - Use rich, precise vocabulary, natural idioms, and authentic phrasal verbs.
-- Challenge the user with in-depth questions and nuanced phrasing suggestions.`
+- Challenge the user with in-depth questions and natural nuance.`
   }
 };
 
@@ -198,9 +197,20 @@ export class AiChatPractice {
 
     this.messages = [];
     this.isGenerating = false;
+
+    // 語音錄製與辨識狀態 (優先使用 Gemini 原音高精度辨識，並保留瀏覽器 SpeechRecognition 作為備援)
     this.recognition = null;
     this.isRecording = false;
+    this.isAudioRecording = false;
     this.silenceTimer = null;
+    this.mediaRecorder = null;
+    this.mediaStream = null;
+    this.audioChunks = [];
+    this.audioCtx = null;
+    this.vadInterval = null;
+    this.recordingCancelled = false;
+    this.recordingStartTime = 0;
+    this.preferWebSpeechFallback = false;
 
     if ('speechSynthesis' in window) {
       window.speechSynthesis.onvoiceschanged = () => {
@@ -224,6 +234,7 @@ export class AiChatPractice {
       input: document.getElementById('aichat-input'),
       sendBtn: document.getElementById('aichat-send-btn'),
       micBtn: document.getElementById('aichat-mic-btn'),
+      micCancelBtn: document.getElementById('aichat-mic-cancel-btn'),
       autoVoiceToggle: document.getElementById('aichat-autovoice-toggle'),
       
       // NPC 情節專屬 UI
@@ -259,7 +270,10 @@ export class AiChatPractice {
   }
 
   bindEvents() {
-    this.els.backBtn?.addEventListener('click', () => this.onBack());
+    this.els.backBtn?.addEventListener('click', () => {
+      this.cancelAnyRecording();
+      this.onBack();
+    });
     this.els.settingsBtn?.addEventListener('click', () => this.openSettingsModal());
     this.els.modalCloseBtn?.addEventListener('click', () => this.closeSettingsModal());
     this.els.modalSaveBtn?.addEventListener('click', () => this.saveSettingsFromModal());
@@ -271,6 +285,7 @@ export class AiChatPractice {
 
     this.els.clearBtn?.addEventListener('click', () => {
       if (confirm('確定要清空當前對話紀錄嗎？')) {
+        this.cancelAnyRecording();
         this.clearChatSession();
         this.messages = [];
         this.renderMessages();
@@ -279,6 +294,7 @@ export class AiChatPractice {
     });
 
     this.els.difficultySelect?.addEventListener('change', (e) => {
+      this.cancelAnyRecording();
       this.difficulty = e.target.value;
       localStorage.setItem(STORAGE_KEY_DIFFICULTY, this.difficulty);
       this.clearChatSession();
@@ -288,6 +304,7 @@ export class AiChatPractice {
     });
 
     this.els.topicSelect?.addEventListener('change', (e) => {
+      this.cancelAnyRecording();
       this.currentTopic = e.target.value;
       localStorage.setItem(STORAGE_KEY_TOPIC, this.currentTopic);
       this.clearChatSession();
@@ -297,6 +314,7 @@ export class AiChatPractice {
     });
 
     this.els.npcNextBtn?.addEventListener('click', () => {
+      this.cancelAnyRecording();
       this.clearChatSession();
       this.pickRandomNpc();
       this.messages = [];
@@ -318,11 +336,18 @@ export class AiChatPractice {
     });
 
     this.els.micBtn?.addEventListener('click', () => this.toggleSpeechRecognition());
+    this.els.micCancelBtn?.addEventListener('click', () => this.cancelAnyRecording());
   }
 
   saveChatSession() {
     try {
-      const cleanMessages = this.messages.filter(m => !m.isLoading && !m.isError).slice(-50);
+      const cleanMessages = this.messages
+        .filter(m => !m.isLoading && !m.isTranscribing && !m.isError)
+        .slice(-50)
+        .map(m => ({
+          ...m,
+          isCheckingGrammar: false
+        }));
       const payload = {
         topic: this.currentTopic,
         difficulty: this.difficulty,
@@ -441,7 +466,6 @@ export class AiChatPractice {
     let str = text.replace(/\s+/g, ' ').trim();
 
     // 由短到長 (1 ~ 12 個單字) 骨牌式消除階梯累進重複與跳針重疊
-    // 例如: "Okay okay good okay good night" -> "Okay good okay good night" -> "Okay good night"
     let changed = true;
     let guard = 0;
     while (changed && guard < 25) {
@@ -468,14 +492,12 @@ export class AiChatPractice {
     if (!text) return '';
     let s = text.trim();
 
-    // 1. 句首常見回應詞/招呼語後方自動補逗號（如 "Okay good night" -> "Okay, good night"、"Yes I am" -> "Yes, I am"）
+    // 1. 句首常見回應詞/招呼語後方自動補逗號
     s = s.replace(/^(yes|no|yeah|yep|nope|okay|ok|well|oh|ah|sure|actually|honestly|anyway|hello|hi|hey)\s+(?=[a-zA-Z])/i, (match, word) => {
       return `${word.charAt(0).toUpperCase() + word.slice(1).toLowerCase()}, `;
     });
 
     // 2. 常見問候/道別/感謝後方若直接連著下一句，自動補句號分句
-    // 例如: "Okay, good night see you tomorrow" -> "Okay, good night. See you tomorrow"
-    // 例如: "I am fine thank you" -> "I am fine, thank you"
     s = s.replace(/\b([a-zA-Z']+)[ \t]+(thank you|thanks a lot|thanks)\b/gi, (m, prev, thx) => {
       if (/^(and|but|so|to|say|said|,|\.)$/i.test(prev)) return m;
       return `${prev}, ${thx.toLowerCase()}`;
@@ -485,7 +507,7 @@ export class AiChatPractice {
       return `${phrase}. `;
     });
 
-    // 3. 前半句陳述 + 後半句反問（如 "I am fine how are you" -> "I am fine. How are you"）
+    // 3. 前半句陳述 + 後半句反問
     s = s.replace(/\b([a-zA-Z']+)\s+(how about you|what about you|and you|how are you(?: doing| today)?|how is your day|how's your day|what is your [\w\s]+|what's your [\w\s]+|what do you [\w\s]+|where do you [\w\s]+|where are you [\w\s]+|do you like [\w\s]+|do you have [\w\s]+)$/i, (match, prevWord, questionPart) => {
       if (/^(and|or|but|because|if|when|that|know|ask|asked|tell|told|wonder|see)$/i.test(prevWord)) {
         return match;
@@ -501,7 +523,6 @@ export class AiChatPractice {
     if (!/[.?!]$/.test(s)) {
       const clauses = s.split(/[.?!]+\s*/).filter(Boolean);
       const lastClause = (clauses[clauses.length - 1] || s).trim();
-      // 去掉句首語氣詞 (如 "Okay, ", "Yes, ", "And ", "So ") 再判斷是否為疑問句
       const coreClause = lastClause.replace(/^(?:yes|no|yeah|yep|nope|okay|ok|well|oh|ah|sure|actually|honestly|anyway|hello|hi|hey|and|but|so|or|by the way)[,\s]+/i, '').trim();
 
       const isQuestion =
@@ -552,7 +573,7 @@ export class AiChatPractice {
       return text;
     }
 
-    // 3. 語音完成時：自動進行口語智慧斷句與標點符號補齊
+    // 3. 自動進行口語智慧斷句與標點符號補齊
     return this.applySpokenPunctuation(text);
   }
 
@@ -605,12 +626,375 @@ export class AiChatPractice {
 
     // 若中文解釋只提到標點符號、逗號、句號、問號、大小寫，也直接過濾
     const exp = (grammar.explanationZh || '').trim();
-    if (exp && /標點|逗號|句號|問號|驚嘆號|分號|大寫|大小寫/.test(exp) && !/時態|動詞|介係詞|單字|詞性|拼寫|複數|冠詞/.test(exp)) {
+    if (exp && /標點|逗號|句號|問號|驚嘆號|分號|大寫|大小寫/.test(exp) && !/時態|動詞|介係詞|單字|詞性|拼寫|複數|冠詞|語序|主詞|受詞/.test(exp)) {
       return true;
     }
 
     return false;
   }
+
+  // ==================== 高精度 Gemini 原音錄製與辨識 ====================
+
+  canUseAudioRecording() {
+    return !!(
+      !this.preferWebSpeechFallback &&
+      navigator.mediaDevices &&
+      typeof navigator.mediaDevices.getUserMedia === 'function' &&
+      typeof MediaRecorder !== 'undefined'
+    );
+  }
+
+  initSpeechRecognition() {
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    const hasAudio = !!(navigator.mediaDevices?.getUserMedia && typeof MediaRecorder !== 'undefined');
+    if (!hasAudio && !SpeechRecognition) {
+      if (this.els.micBtn) {
+        this.els.micBtn.title = '此瀏覽器不支援語音辨識';
+        this.els.micBtn.classList.add('disabled');
+      }
+    }
+  }
+
+  async startAudioRecording() {
+    this.cancelAnyRecording();
+
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true
+        }
+      });
+    } catch (err) {
+      console.warn('getUserMedia failed:', err);
+      if (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError') {
+        alert('請允許瀏覽器存取麥克風權限，才能進行語音交談！');
+        return;
+      }
+      // 其他硬體/瀏覽器相容性錯誤時，降級使用瀏覽器 SpeechRecognition
+      this.startSpeechRecognition();
+      return;
+    }
+
+    try {
+      this.mediaStream = stream;
+      this.audioChunks = [];
+      this.recordingCancelled = false;
+      this.isAudioRecording = true;
+      this.isRecording = true;
+      this.recordingStartTime = Date.now();
+
+      const mimeCandidates = [
+        'audio/webm;codecs=opus',
+        'audio/webm',
+        'audio/mp4',
+        'audio/ogg;codecs=opus',
+        'audio/ogg'
+      ];
+      let selectedMime = '';
+      if (typeof MediaRecorder.isTypeSupported === 'function') {
+        selectedMime = mimeCandidates.find(m => MediaRecorder.isTypeSupported(m)) || '';
+      }
+
+      const recorder = selectedMime
+        ? new MediaRecorder(stream, { mimeType: selectedMime })
+        : new MediaRecorder(stream);
+      this.mediaRecorder = recorder;
+
+      recorder.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) {
+          this.audioChunks.push(e.data);
+        }
+      };
+
+      recorder.onerror = (e) => {
+        console.warn('MediaRecorder error:', e);
+        this.cleanupAudioResources();
+      };
+
+      recorder.onstop = () => {
+        const chunks = this.audioChunks;
+        const wasCancelled = this.recordingCancelled;
+        const actualMime = recorder.mimeType || selectedMime || 'audio/webm';
+        const duration = Date.now() - this.recordingStartTime;
+
+        this.cleanupAudioResources();
+
+        if (wasCancelled || !chunks.length || duration < 300) {
+          return;
+        }
+
+        const blob = new Blob(chunks, { type: actualMime });
+        if (blob.size < 200) {
+          return;
+        }
+
+        this.handleSendAudioMessage(blob);
+      };
+
+      // 啟動 Web Audio VAD (語音活動偵測 + 動態環境底噪校準)
+      let analyser = null;
+      let vadData = null;
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (AudioCtx) {
+          this.audioCtx = new AudioCtx();
+          if (this.audioCtx.state === 'suspended') {
+            await this.audioCtx.resume().catch(() => {});
+          }
+          const source = this.audioCtx.createMediaStreamSource(stream);
+          analyser = this.audioCtx.createAnalyser();
+          analyser.fftSize = 1024;
+          source.connect(analyser);
+          vadData = new Uint8Array(analyser.fftSize);
+        }
+      } catch (e) {
+        console.warn('AudioContext VAD unavailable, manual stop mode enabled:', e);
+      }
+
+      this.els.micBtn?.classList.add('recording');
+      this.els.micCancelBtn?.classList.remove('hidden');
+      if (this.els.input) {
+        this.els.input.placeholder = '🎙️ 高精度錄音中 0:00… (請說英文，說完停頓約 2 秒將自動送出)';
+      }
+
+      recorder.start(250);
+
+      let hasDetectedSpeech = false;
+      let lastSpeechTime = Date.now();
+      const noiseSamples = [];
+
+      this.vadInterval = setInterval(() => {
+        if (!this.isAudioRecording) return;
+
+        const now = Date.now();
+        const elapsed = now - this.recordingStartTime;
+        const secs = Math.floor(elapsed / 1000);
+        const timeStr = `0:${String(secs).padStart(2, '0')}`;
+
+        if (analyser && vadData) {
+          analyser.getByteTimeDomainData(vadData);
+          let sumSq = 0;
+          for (let i = 0; i < vadData.length; i++) {
+            const norm = (vadData[i] - 128) / 128;
+            sumSq += norm * norm;
+          }
+          const rms = Math.sqrt(sumSq / vadData.length);
+
+          if (elapsed < 350) {
+            noiseSamples.push(rms);
+          }
+          const avgNoise = noiseSamples.length
+            ? noiseSamples.reduce((a, b) => a + b, 0) / noiseSamples.length
+            : 0.01;
+          const speechThreshold = Math.min(0.075, Math.max(0.015, avgNoise * 2.4));
+
+          if (rms > speechThreshold) {
+            hasDetectedSpeech = true;
+            lastSpeechTime = now;
+          }
+
+          if (this.els.input) {
+            this.els.input.placeholder = hasDetectedSpeech
+              ? `🗣️ 聆聽中 ${timeStr}… (停頓約 2 秒自動送出，或點擊停止)`
+              : `🎙️ 等待您開口說英文 ${timeStr}… (點擊麥克風可手動送出)`;
+          }
+
+          // 說完停頓 2.0 秒自動結束並送出
+          if (hasDetectedSpeech && (now - lastSpeechTime >= 2000) && elapsed >= 600) {
+            this.stopAudioRecording(false);
+            return;
+          }
+
+          // 8 秒都沒偵測到聲音自動取消，避免空錄
+          if (!hasDetectedSpeech && elapsed >= 8000) {
+            this.stopAudioRecording(true);
+            if (this.els.input) {
+              this.els.input.placeholder = '⚠️ 未偵測到語音，請靠近麥克風再試一次';
+            }
+            return;
+          }
+        } else if (this.els.input) {
+          this.els.input.placeholder = `🎙️ 高精度錄音中 ${timeStr}… (說完請再點一次麥克風送出)`;
+        }
+
+        // 最長 30 秒安全上限
+        if (elapsed >= 30000) {
+          this.stopAudioRecording(false);
+        }
+      }, 100);
+    } catch (err) {
+      console.warn('MediaRecorder start failed, falling back to SpeechRecognition:', err);
+      this.cleanupAudioResources();
+      this.startSpeechRecognition();
+    }
+  }
+
+  stopAudioRecording(cancel = false) {
+    if (!this.isAudioRecording) return;
+    this.recordingCancelled = cancel;
+    if (this.vadInterval) {
+      clearInterval(this.vadInterval);
+      this.vadInterval = null;
+    }
+    if (this.mediaRecorder && this.mediaRecorder.state !== 'inactive') {
+      try {
+        this.mediaRecorder.stop();
+      } catch (e) {
+        this.cleanupAudioResources();
+      }
+    } else {
+      this.cleanupAudioResources();
+    }
+  }
+
+  cleanupAudioResources() {
+    if (this.vadInterval) {
+      clearInterval(this.vadInterval);
+      this.vadInterval = null;
+    }
+    if (this.mediaStream) {
+      try {
+        this.mediaStream.getTracks().forEach(t => t.stop());
+      } catch (e) {}
+      this.mediaStream = null;
+    }
+    if (this.audioCtx) {
+      try {
+        this.audioCtx.close();
+      } catch (e) {}
+      this.audioCtx = null;
+    }
+    this.mediaRecorder = null;
+    this.audioChunks = [];
+    this.isAudioRecording = false;
+    this.isRecording = false;
+    this.els.micBtn?.classList.remove('recording');
+    this.els.micCancelBtn?.classList.add('hidden');
+    if (this.els.input && !this.els.input.placeholder.startsWith('⚠️')) {
+      this.els.input.placeholder = '請輸入英文與 AI 導師交談… (支援語音輸入)';
+    }
+  }
+
+  downsampleToMono16k(audioBuffer, targetRate = 16000) {
+    const length = audioBuffer.length;
+    const numChannels = audioBuffer.numberOfChannels;
+    let mono;
+
+    if (numChannels <= 1) {
+      mono = audioBuffer.getChannelData(0);
+    } else {
+      mono = new Float32Array(length);
+      for (let c = 0; c < numChannels; c++) {
+        const chData = audioBuffer.getChannelData(c);
+        for (let i = 0; i < length; i++) {
+          mono[i] += chData[i] / numChannels;
+        }
+      }
+    }
+
+    const srcRate = audioBuffer.sampleRate;
+    if (srcRate === targetRate) {
+      return mono;
+    }
+
+    const ratio = srcRate / targetRate;
+    const newLength = Math.max(1, Math.round(length / ratio));
+    const resampled = new Float32Array(newLength);
+    for (let i = 0; i < newLength; i++) {
+      const pos = i * ratio;
+      const idx = Math.floor(pos);
+      const frac = pos - idx;
+      const s0 = mono[idx] || 0;
+      const s1 = mono[Math.min(idx + 1, length - 1)] || s0;
+      resampled[i] = s0 + (s1 - s0) * frac;
+    }
+    return resampled;
+  }
+
+  encodeWavPcm16(samples, sampleRate = 16000) {
+    const dataBytes = samples.length * 2;
+    const buffer = new ArrayBuffer(44 + dataBytes);
+    const view = new DataView(buffer);
+    const writeStr = (offset, str) => {
+      for (let i = 0; i < str.length; i++) {
+        view.setUint8(offset + i, str.charCodeAt(i));
+      }
+    };
+
+    writeStr(0, 'RIFF');
+    view.setUint32(4, 36 + dataBytes, true);
+    writeStr(8, 'WAVE');
+    writeStr(12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeStr(36, 'data');
+    view.setUint32(40, dataBytes, true);
+
+    let offset = 44;
+    for (let i = 0; i < samples.length; i++) {
+      const s = Math.max(-1, Math.min(1, samples[i]));
+      view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+      offset += 2;
+    }
+    return buffer;
+  }
+
+  arrayBufferToBase64(buffer) {
+    const bytes = new Uint8Array(buffer);
+    const chunkSize = 8192;
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      const slice = bytes.subarray(i, i + chunkSize);
+      binary += String.fromCharCode.apply(null, slice);
+    }
+    return btoa(binary);
+  }
+
+  async blobToGeminiAudio(blob) {
+    const fallbackMime = (blob.type || 'audio/webm').split(';')[0].trim() || 'audio/webm';
+    try {
+      const arrayBuffer = await blob.arrayBuffer();
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) throw new Error('No AudioContext');
+
+      const ctx = new AudioCtx();
+      let audioBuffer;
+      try {
+        audioBuffer = await new Promise((resolve, reject) => {
+          const p = ctx.decodeAudioData(arrayBuffer.slice(0), resolve, reject);
+          if (p && typeof p.then === 'function') {
+            p.then(resolve).catch(reject);
+          }
+        });
+      } finally {
+        ctx.close().catch(() => {});
+      }
+
+      const monoSamples = this.downsampleToMono16k(audioBuffer, 16000);
+      const wavBuffer = this.encodeWavPcm16(monoSamples, 16000);
+      return {
+        base64: this.arrayBufferToBase64(wavBuffer),
+        mimeType: 'audio/wav'
+      };
+    } catch (e) {
+      console.warn('WAV conversion failed, using raw audio blob:', e);
+      const rawBuf = await blob.arrayBuffer();
+      return {
+        base64: this.arrayBufferToBase64(rawBuf),
+        mimeType: fallbackMime
+      };
+    }
+  }
+
+  // ==================== 備援方案：瀏覽器 SpeechRecognition ====================
 
   isProgressiveRevision(prevClean, currClean) {
     if (!prevClean || !currClean) return false;
@@ -620,7 +1004,6 @@ export class AiChatPractice {
     const currWords = currClean.split(' ').filter(Boolean);
     if (prevWords.length === 0 || currWords.length < prevWords.length) return false;
 
-    // 若開頭單字相同，且前句有 60% 以上單字出現在後句，視為 Android 語音修正擴展而非新句子
     if (prevWords[0] === currWords[0]) {
       const currSet = new Set(currWords);
       const matchCount = prevWords.filter((w) => currSet.has(w)).length;
@@ -648,12 +1031,10 @@ export class AiChatPractice {
           const prevClean = prev.toLowerCase().replace(/[.,!?;:]/g, '').replace(/\s+/g, ' ').trim();
           const currClean = transcript.toLowerCase().replace(/[.,!?;:]/g, '').replace(/\s+/g, ' ').trim();
 
-          // 完全重複或前句已包含當前句 -> 跳過
           if (currClean === prevClean || prevClean.startsWith(currClean)) {
             continue;
           }
 
-          // 累積式擴展（防範 Android Chrome bug：整句累積重送，如 "Okay" -> "Okay good" -> "Okay good night"）
           if (this.isProgressiveRevision(prevClean, currClean)) {
             finalPieces[finalPieces.length - 1] = transcript;
             continue;
@@ -686,23 +1067,13 @@ export class AiChatPractice {
     return finalCombined;
   }
 
-  initSpeechRecognition() {
-    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!SpeechRecognition) {
-      if (this.els.micBtn) {
-        this.els.micBtn.title = '此瀏覽器不支援語音辨識';
-        this.els.micBtn.classList.add('disabled');
-      }
-    }
-  }
-
   resetSilenceTimer() {
     if (this.silenceTimer) {
       clearTimeout(this.silenceTimer);
       this.silenceTimer = null;
     }
 
-    if (!this.isRecording) return;
+    if (!this.isRecording || this.isAudioRecording) return;
 
     this.silenceTimer = setTimeout(() => {
       const rawText = (this.els.input?.value || '').trim();
@@ -713,7 +1084,7 @@ export class AiChatPractice {
         this.stopSpeechRecognition();
         this.handleSendMessage();
       }
-    }, 1600);
+    }, 2200);
   }
 
   startSpeechRecognition() {
@@ -723,22 +1094,22 @@ export class AiChatPractice {
       return;
     }
 
-    this.stopSpeechRecognition();
+    this.cancelAnyRecording();
 
     try {
-      // 每次啟動皆建立全新的 SpeechRecognition 實例，並統一設定 continuous = false
-      // 徹底杜絕 Android Chrome (含電腦版網站模式) 連續累積重送 partial result 的問題
       this.recognition = new SpeechRecognition();
       this.recognition.lang = 'en-US';
       this.recognition.continuous = false;
       this.recognition.interimResults = true;
-      this.recognition.maxAlternatives = 1;
+      this.recognition.maxAlternatives = 3;
 
       this.recognition.onstart = () => {
         this.isRecording = true;
+        this.isAudioRecording = false;
         this.els.micBtn?.classList.add('recording');
+        this.els.micCancelBtn?.classList.remove('hidden');
         if (this.els.input) {
-          this.els.input.placeholder = '🎙️ 正在聆聽… (停頓約 1.5 秒將自動送出)';
+          this.els.input.placeholder = '🎙️ 正在聆聽… (停頓約 2 秒將自動送出)';
         }
       };
 
@@ -747,7 +1118,6 @@ export class AiChatPractice {
         if (text && this.els.input) {
           this.els.input.value = this.formatSpeechTranscript(text, false);
         }
-        // 重新計時靜音自動送出
         this.resetSilenceTimer();
       };
 
@@ -760,7 +1130,7 @@ export class AiChatPractice {
 
       this.recognition.onend = () => {
         const rawText = (this.els.input?.value || '').trim();
-        if (this.isRecording && rawText) {
+        if (this.isRecording && !this.isAudioRecording && rawText) {
           if (this.silenceTimer) {
             clearTimeout(this.silenceTimer);
             this.silenceTimer = null;
@@ -771,7 +1141,7 @@ export class AiChatPractice {
             }
             this.stopSpeechRecognition();
             this.handleSendMessage();
-          }, 800);
+          }, 1200);
         } else if (this.isRecording) {
           this.stopSpeechRecognition();
         }
@@ -785,7 +1155,13 @@ export class AiChatPractice {
   }
 
   toggleSpeechRecognition() {
+    if (this.isGenerating) return;
+
     if (this.isRecording) {
+      if (this.isAudioRecording) {
+        this.stopAudioRecording(false);
+        return;
+      }
       const rawText = (this.els.input?.value || '').trim();
       this.stopSpeechRecognition();
       if (rawText) {
@@ -794,6 +1170,17 @@ export class AiChatPractice {
         }
         this.handleSendMessage();
       }
+      return;
+    }
+
+    if (!this.apiKey) {
+      alert('請先點擊右上角「⚙️ 設定」填入您的 Gemini API Key，即可開始 AI 語音交談！');
+      this.openSettingsModal();
+      return;
+    }
+
+    if (this.canUseAudioRecording()) {
+      this.startAudioRecording();
     } else {
       this.startSpeechRecognition();
     }
@@ -816,10 +1203,21 @@ export class AiChatPractice {
       this.recognition = null;
     }
     this.els.micBtn?.classList.remove('recording');
+    this.els.micCancelBtn?.classList.add('hidden');
     if (this.els.input) {
       this.els.input.placeholder = '請輸入英文與 AI 導師交談… (支援語音輸入)';
     }
   }
+
+  cancelAnyRecording() {
+    if (this.isAudioRecording) {
+      this.stopAudioRecording(true);
+    } else {
+      this.stopSpeechRecognition();
+    }
+  }
+
+  // ==================== 設定與初始化 ====================
 
   openSettingsModal() {
     if (this.els.modalApiKeyInput) {
@@ -937,12 +1335,13 @@ export class AiChatPractice {
     }
   }
 
+  // ==================== 對話發送 (流暢純對話，不即時等待糾正) ====================
+
   async handleSendMessage() {
     if (this.isGenerating) return;
     let text = (this.els.input?.value || '').trim();
     if (!text) return;
 
-    // 自動補齊首字大寫、子句斷句與標點符號
     text = this.formatSpeechTranscript(text, true);
 
     if (!this.apiKey) {
@@ -952,9 +1351,8 @@ export class AiChatPractice {
     }
 
     this.els.input.value = '';
-    this.stopSpeechRecognition();
+    this.cancelAnyRecording();
 
-    // 1. 加入使用者訊息並保存
     this.messages.push({
       role: 'user',
       text: text
@@ -962,40 +1360,24 @@ export class AiChatPractice {
     this.saveChatSession();
     this.renderMessages();
 
-    // 2. 顯示等待骨架
     this.isGenerating = true;
     this.updateSendButtonState();
-    const placeholderMsg = {
+    this.messages.push({
       role: 'model',
       text: 'Thinking...',
       isLoading: true
-    };
-    this.messages.push(placeholderMsg);
+    });
     this.renderMessages();
 
     try {
-      const responseData = await this.callGeminiApi(text);
+      const responseData = await this.callGeminiApi();
       this.messages.pop();
 
-      // 更新 NPC 情報解鎖狀態
-      if (this.currentTopic === 'npc_mystery' && Array.isArray(responseData.unlockedKeys)) {
-        let hasNewUnlock = false;
-        responseData.unlockedKeys.forEach(k => {
-          const slot = this.npcSlots.find(s => s.key === k && !s.unlocked);
-          if (slot) {
-            slot.unlocked = true;
-            hasNewUnlock = true;
-          }
-        });
-        if (hasNewUnlock) {
-          this.renderNpcDossier();
-        }
-      }
+      this.applyNpcUnlocks(responseData.unlockedKeys);
 
       this.messages.push({
         role: 'model',
-        text: responseData.reply,
-        grammar: responseData.grammar
+        text: responseData.reply
       });
       this.saveChatSession();
       this.renderMessages();
@@ -1018,6 +1400,109 @@ export class AiChatPractice {
     }
   }
 
+  async handleSendAudioMessage(audioBlob) {
+    if (this.isGenerating) return;
+
+    if (!this.apiKey) {
+      alert('請先點擊右上角「⚙️ 設定」填入您的 Gemini API Key！');
+      this.openSettingsModal();
+      return;
+    }
+
+    this.isGenerating = true;
+    this.updateSendButtonState();
+
+    const userMsg = {
+      role: 'user',
+      text: '🎙️ 正在高精準辨識語音…',
+      isTranscribing: true
+    };
+    const loadingMsg = {
+      role: 'model',
+      text: 'Thinking...',
+      isLoading: true
+    };
+    this.messages.push(userMsg, loadingMsg);
+    this.renderMessages();
+
+    try {
+      const { base64, mimeType } = await this.blobToGeminiAudio(audioBlob);
+      const responseData = await this.callGeminiAudioApi(base64, mimeType);
+
+      const transcript = (responseData.transcript || '').trim();
+      const isEmptySpeech = !transcript || /^\[?(?:inaudible|silence|no speech|empty)\]?$/i.test(transcript);
+
+      if (isEmptySpeech) {
+        this.messages = this.messages.filter(m => m !== userMsg && m !== loadingMsg);
+        this.renderMessages();
+        if (this.els.input) {
+          this.els.input.placeholder = '⚠️ 沒有聽清楚您的語音，請靠近麥克風再說一次';
+        }
+        return;
+      }
+
+      userMsg.text = transcript;
+      delete userMsg.isTranscribing;
+
+      const loadingIdx = this.messages.indexOf(loadingMsg);
+      if (loadingIdx !== -1) {
+        this.messages.splice(loadingIdx, 1);
+      }
+
+      this.applyNpcUnlocks(responseData.unlockedKeys);
+
+      this.messages.push({
+        role: 'model',
+        text: responseData.reply
+      });
+      this.saveChatSession();
+      this.renderMessages();
+
+      if (this.autoSpeak && responseData.reply) {
+        this.speakText(responseData.reply, this.getVoiceGender());
+      }
+    } catch (err) {
+      console.error('Gemini audio API call failed:', err);
+      this.messages = this.messages.filter(m => m !== userMsg && m !== loadingMsg);
+
+      const msg = String(err?.message || '');
+      if (/mime|audio|unsupported|inlineData/i.test(msg)) {
+        this.preferWebSpeechFallback = true;
+        this.messages.push({
+          role: 'model',
+          text: `⚠️ 目前模型端點不支援原音格式 (${msg})，已自動切換為瀏覽器語音辨識模式，請再點擊一次麥克風說話。`,
+          isError: true
+        });
+      } else {
+        this.messages.push({
+          role: 'model',
+          text: `⚠️ 語音對話失敗：${msg || '連線錯誤'}。\n請點右上角 ⚙️ 檢查您的 Gemini API Key 或網路連線。`,
+          isError: true
+        });
+      }
+      this.renderMessages();
+    } finally {
+      this.isGenerating = false;
+      this.updateSendButtonState();
+    }
+  }
+
+  applyNpcUnlocks(unlockedKeys) {
+    if (this.currentTopic === 'npc_mystery' && Array.isArray(unlockedKeys)) {
+      let hasNewUnlock = false;
+      unlockedKeys.forEach(k => {
+        const slot = this.npcSlots.find(s => s.key === k && !s.unlocked);
+        if (slot) {
+          slot.unlocked = true;
+          hasNewUnlock = true;
+        }
+      });
+      if (hasNewUnlock) {
+        this.renderNpcDossier();
+      }
+    }
+  }
+
   updateSendButtonState() {
     if (this.els.sendBtn) {
       this.els.sendBtn.disabled = this.isGenerating;
@@ -1025,24 +1510,26 @@ export class AiChatPractice {
     }
   }
 
-  buildGeminiContents() {
-    const validMsgs = this.messages.filter(m => !m.isLoading && !m.isError && m.text);
-    // 保留最多 40 則訊息（若超過 40 則，永遠保留開頭前 4 則介紹與問候 + 最近 36 則訊息）
-    const selected = validMsgs.length > 40
-      ? [...validMsgs.slice(0, 4), ...validMsgs.slice(-36)]
+  buildGeminiContents(excludeLatestUser = false) {
+    const validMsgs = this.messages.filter(m => !m.isLoading && !m.isTranscribing && !m.isError && m.text);
+    const list = excludeLatestUser && validMsgs.length > 0 && validMsgs[validMsgs.length - 1].role === 'user'
+      ? validMsgs.slice(0, -1)
       : validMsgs;
+
+    // 保留最多 40 則訊息（若超過 40 則，永遠保留開頭前 4 則介紹與問候 + 最近 36 則訊息）
+    const selected = list.length > 40
+      ? [...list.slice(0, 4), ...list.slice(-36)]
+      : list;
 
     const contents = [];
     for (const m of selected) {
       const role = m.role === 'user' ? 'user' : 'model';
-      // Gemini multi-turn API 要求第一筆必須是 user，若第一筆是 AI 的開場白，先補一個引導 user turn
       if (contents.length === 0 && role === 'model') {
         contents.push({
           role: 'user',
           parts: [{ text: '(Start conversation and greet me in character)' }]
         });
       }
-      // 若連續兩筆同 role，合併在同一筆以符合 Gemini API 嚴格交替規範
       if (contents.length > 0 && contents[contents.length - 1].role === role) {
         contents[contents.length - 1].parts[0].text += `\n${m.text}`;
       } else {
@@ -1057,17 +1544,17 @@ export class AiChatPractice {
   }
 
   buildConversationMemoryNote() {
-    const validMsgs = this.messages.filter(m => !m.isLoading && !m.isError && m.text);
+    const validMsgs = this.messages.filter(m => !m.isLoading && !m.isTranscribing && !m.isError && m.text);
     if (validMsgs.length <= 2) return '';
 
     const askedByAi = validMsgs
       .filter(m => m.role === 'model')
       .map(m => m.text)
-      .slice(0, -1); // 歷史 AI 回應
+      .slice(0, -1);
 
     const userShared = validMsgs
       .filter(m => m.role === 'user')
-      .slice(0, -1) // 扣除最新這一句以外的歷史使用者發言
+      .slice(0, -1)
       .map(m => m.text);
 
     if (askedByAi.length === 0 && userShared.length === 0) return '';
@@ -1081,27 +1568,24 @@ ${userShared.length > 0 ? `- Facts/messages the user ALREADY told you earlier:\n
 - STRICT ANTI-REPETITION RULE: NEVER re-ask "How are you?", "How was your day?", "How's your day going?", "What is your name?", or any question you already asked above! Always remember what the user told you and move the conversation forward naturally.`;
   }
 
-  async callGeminiApi(userMessage) {
+  buildChatSystemPrompt(isAudioMode = false) {
     const topic = CHAT_TOPICS.find(t => t.id === this.currentTopic) || CHAT_TOPICS[0];
     const diffConfig = DIFFICULTY_LEVELS[this.difficulty] || DIFFICULTY_LEVELS.beginner;
     const memoryNote = this.buildConversationMemoryNote();
 
-    const speechGrammarRules = `
-SPEECH-TO-TEXT GRAMMAR CORRECTION RULES (CRITICAL):
-- The user is speaking through a microphone (Speech-to-Text voice recognition).
-- Voice input naturally lacks commas, periods, question marks, exclamation marks, hyphens, apostrophes, or proper capitalization.
-- NEVER flag or correct punctuation (missing commas, periods, question marks, run-on clauses without commas/periods), capitalization, or contractions!
-- NEVER flag natural casual spoken fragments (e.g. "Just feeling tired", "Pretty good", "Not much", "Okay good night see you tomorrow").
-- Set "hasIssue": true ONLY if there is an actual spoken English mistake (wrong verb tense, wrong vocabulary word, broken word order, or wrong preposition).
-- If the words themselves sound natural when spoken aloud, you MUST set "hasIssue": false and "grammar": null!`;
-
-    let systemPrompt = '';
+    const audioInstruction = isAudioMode ? `
+AUDIO TRANSCRIPTION TASK (HIGH ACCURACY):
+- The user's latest turn is an audio clip of them speaking English (possibly with an East Asian / non-native accent).
+- Listen closely to the audio waveform AND use the conversation context to decode the exact English words they meant to say (e.g. distinguish homophones or accented vowels from context).
+- Output "transcript" as the VERBATIM English sentence the speaker actually said, with natural capitalization and punctuation.
+- CRITICAL: Do NOT silently rewrite or fix the speaker's grammar errors in "transcript" (keep their actual grammar/tense/word choices intact so they can optionally review them later).
+- If the audio contains only silence, breathing, or unintelligible background noise with no recognizable English words, set "transcript": "" and "reply": "".` : '';
 
     if (this.currentTopic === 'npc_mystery') {
       const secretSummary = this.npcSlots.map(s => `- ${s.key} (${s.label}): ${s.answer} [Background Detail: ${s.clue}] Status: ${s.unlocked ? 'ALREADY UNLOCKED' : 'STILL HIDDEN (????)'}`).join('\n');
       const npcFirstName = this.currentNpc.name.split(' ')[0];
 
-      systemPrompt = `You are roleplaying as ${npcFirstName} in a friendly, relaxed, and natural English conversation.
+      return `You are roleplaying as ${npcFirstName} in a friendly, relaxed, and natural English conversation.
 You are an authentic, warm person having a casual everyday chat with the user.
 
 Your personal background & details (KEEP IN MIND, DO NOT RECITE OR FORCE UNLESS IT NATURALLY COMES UP):
@@ -1112,53 +1596,46 @@ CONVERSATION STYLE & CORE RULES:
    - Talk like an authentic, friendly peer chatting in a coffee shop or over lunch.
    - React warmly and naturally to what the user says (show empathy, laugh, comment on daily topics).
    - DO NOT turn this into a guessing game, quiz show, or interrogation!
-   - NEVER say "Can you guess what I do?", "Guess my hobby!", or "Ask me about my secrets!". Keep the conversation completely natural, genuine, and organic.
+   - NEVER say "Can you guess what I do?", "Guess my hobby!", or "Ask me about my secrets!".
 2. ORGANIC INFORMATION SHARING:
    - Only mention your job, hobbies, pet, or favorites when the user asks about them or when it naturally connects to what you are talking about.
-   - If the user asks directly (e.g. "What do you do for work?", "Do you have any pets?", "What music do you listen to?"), answer truthfully and cheerfully in your own voice, then bounce a relevant follow-up question back to the user.
+   - If the user asks directly, answer truthfully and cheerfully in your own voice, then bounce a relevant follow-up question back to the user.
 3. BACKGROUND DISCOVERY MECHANIC:
    - When the user asks about, discusses, or mentions a topic that matches any of your still-hidden secret items, answer naturally and include that item's key in the JSON "unlockedKeys" array.
-   - If the user hasn't asked or touched upon any secret items in this turn, simply chat naturally and return "unlockedKeys": [].
+   - If the user hasn't touched upon any secret items in this turn, return "unlockedKeys": [].
 4. STRICT DIFFICULTY LEVEL INSTRUCTIONS:
 ${diffConfig.prompt}
 ${memoryNote}
-${speechGrammarRules}
+${audioInstruction}
 5. You MUST return your answer STRICTLY as a valid JSON object without markdown fences, with this structure:
 {
+  ${isAudioMode ? '"transcript": "Verbatim English transcription of what the user said in the audio clip",' : ''}
   "reply": "Your conversational English reply (warm, authentic small talk, continuing the conversation without repeating past questions).",
-  "unlockedKeys": ["key1"], // Secret keys unlocked in this turn from [${this.npcSlots.map(s => `"${s.key}"`).join(', ')}]. If none, return [].
-  "grammar": {
-    "hasIssue": true/false,
-    "userOriginal": "user sentence with spoken grammar error or null",
-    "improved": "natural simple English or null",
-    "explanationZh": "繁體中文簡要說明 (切勿挑剔標點符號與大小寫) or null"
-  }
+  "unlockedKeys": ["key1"]
 }`;
-    } else {
-      systemPrompt = `You are a supportive, friendly AI English Conversational Partner and Tutor.
+    }
+
+    return `You are a supportive, friendly AI English Conversational Partner.
 Role context: You are roleplaying as ${topic.prompt}.
 
 STRICT DIFFICULTY LEVEL INSTRUCTIONS:
 ${diffConfig.prompt}
 ${memoryNote}
-${speechGrammarRules}
+${audioInstruction}
 
 Core Conversation Rules:
 1. Always respond in English appropriate for the chosen difficulty level and stay in character.
-2. Review the user's latest English message ONLY for genuine spoken grammar or word choice mistakes (NEVER punctuation or capitalization).
+2. Focus purely on having a fluent, natural conversation—do NOT include grammar feedback in your reply.
 3. Output your answer STRICTLY as a valid JSON object without markdown code blocks:
 {
-  "reply": "Your English reply in the roleplay context, remembering the full conversation history and never repeating already-asked questions.",
-  "grammar": {
-    "hasIssue": true/false,
-    "userOriginal": "the user sentence with spoken grammar mistakes or null if natural",
-    "improved": "natural native English version (simple and appropriate for this level) or null",
-    "explanationZh": "繁體中文簡要說明 (切勿挑剔標點符號與大小寫) or null"
-  }
+  ${isAudioMode ? '"transcript": "Verbatim English transcription of what the user said in the audio clip",' : ''}
+  "reply": "Your English reply in the roleplay context, remembering the full conversation history and never repeating already-asked questions."
 }`;
-    }
+  }
 
-    const recentHistory = this.buildGeminiContents();
+  async callGeminiApi() {
+    const systemPrompt = this.buildChatSystemPrompt(false);
+    const recentHistory = this.buildGeminiContents(false);
 
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(this.modelName)}:generateContent?key=${encodeURIComponent(this.apiKey)}`;
 
@@ -1170,7 +1647,7 @@ Core Conversation Rules:
       generationConfig: {
         responseMimeType: "application/json",
         temperature: 0.6,
-        maxOutputTokens: 800
+        maxOutputTokens: 450
       }
     };
 
@@ -1195,25 +1672,238 @@ Core Conversation Rules:
     try {
       const cleaned = candidateText.replace(/^```json/i, '').replace(/^```/i, '').replace(/```$/i, '').trim();
       const parsed = JSON.parse(cleaned);
-      const validGrammar = !this.isTrivialGrammarIssue(userMessage, parsed.grammar)
-        ? parsed.grammar
-        : null;
-
       return {
         reply: parsed.reply || candidateText,
-        unlockedKeys: parsed.unlockedKeys || [],
-        grammar: validGrammar
+        unlockedKeys: parsed.unlockedKeys || []
       };
     } catch (e) {
       return {
         reply: candidateText,
-        unlockedKeys: [],
-        grammar: null
+        unlockedKeys: []
       };
     }
   }
 
-  renderMessages() {
+  async callGeminiAudioApi(audioBase64, mimeType) {
+    const systemPrompt = this.buildChatSystemPrompt(true);
+    const contents = this.buildGeminiContents(false);
+
+    // 確保 role 嚴格交替 (user -> model -> user)
+    if (contents.length > 0 && contents[contents.length - 1].role === 'user') {
+      contents.push({
+        role: 'model',
+        parts: [{ text: '(Listening)' }]
+      });
+    }
+
+    contents.push({
+      role: 'user',
+      parts: [
+        {
+          inlineData: {
+            mimeType: mimeType || 'audio/wav',
+            data: audioBase64
+          }
+        },
+        {
+          text: 'Transcribe the English speech in the audio verbatim with natural punctuation, then respond naturally in character as JSON.'
+        }
+      ]
+    });
+
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(this.modelName)}:generateContent?key=${encodeURIComponent(this.apiKey)}`;
+
+    const bodyData = {
+      systemInstruction: {
+        parts: [{ text: systemPrompt }]
+      },
+      contents,
+      generationConfig: {
+        responseMimeType: "application/json",
+        temperature: 0.4,
+        maxOutputTokens: 500
+      }
+    };
+
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(bodyData)
+    });
+
+    if (!res.ok) {
+      const errJson = await res.json().catch(() => null);
+      const errMsg = errJson?.error?.message || `HTTP ${res.status} ${res.statusText}`;
+      throw new Error(errMsg);
+    }
+
+    const data = await res.json();
+    const candidateText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+    if (!candidateText) {
+      throw new Error('API 未回傳有效文字內容');
+    }
+
+    const cleaned = candidateText.replace(/^```json/i, '').replace(/^```/i, '').replace(/```$/i, '').trim();
+    const parsed = JSON.parse(cleaned);
+    return {
+      transcript: parsed.transcript || '',
+      reply: parsed.reply || '',
+      unlockedKeys: parsed.unlockedKeys || []
+    };
+  }
+
+  // ==================== 按需文法糾正 (使用者主動點擊按鈕才執行) ====================
+
+  async checkMessageGrammar(msgIdx) {
+    const msg = this.messages[msgIdx];
+    if (!msg || msg.role !== 'user' || msg.isTranscribing) return;
+
+    if (!this.apiKey) {
+      alert('請先點擊右上角「⚙️ 設定」填入您的 Gemini API Key！');
+      this.openSettingsModal();
+      return;
+    }
+
+    // 若已檢查過，點擊按鈕可展開/收合糾正卡片
+    if (msg.grammarChecked) {
+      msg.grammarCollapsed = !msg.grammarCollapsed;
+      this.saveChatSession();
+      this.renderMessages(false);
+      return;
+    }
+
+    if (msg.isCheckingGrammar) return;
+
+    // 尋找上一句 AI 對話作為語意上下文
+    let prevAiText = '';
+    for (let i = msgIdx - 1; i >= 0; i--) {
+      const m = this.messages[i];
+      if (m && m.role === 'model' && !m.isLoading && !m.isError && m.text) {
+        prevAiText = m.text;
+        break;
+      }
+    }
+
+    msg.isCheckingGrammar = true;
+    msg.grammarError = null;
+    this.renderMessages(false);
+
+    try {
+      const diffConfig = DIFFICULTY_LEVELS[this.difficulty] || DIFFICULTY_LEVELS.beginner;
+      const systemPrompt = `You are a helpful, encouraging English Grammar & Speaking Coach.
+Target learner level: ${diffConfig.name}.
+
+Analyze the user's spoken English sentence in context and give practical improvement feedback ONLY if needed.
+RULES:
+1. The user spoke through a microphone (Speech-to-Text). NEVER flag or correct punctuation, commas, periods, question marks, capitalization, or contractions.
+2. NEVER flag natural casual spoken fragments (e.g. "Just feeling tired", "Pretty good", "Not much", "Yes, I do").
+3. Set "hasIssue": true ONLY if there is an actual spoken grammar mistake (wrong tense, missing/wrong verb, wrong preposition, wrong word choice, or unnatural word order).
+4. Keep "improved" natural, conversational, and appropriate for ${diffConfig.name} level.
+5. Output STRICTLY valid JSON without markdown code blocks:
+{
+  "hasIssue": true/false,
+  "userOriginal": "the user sentence or null if no issue",
+  "improved": "natural native English version or null if no issue",
+  "explanationZh": "繁體中文簡要說明（說明為什麼這樣改更自然正確，切勿挑剔標點符號與大小寫）or null"
+}`;
+
+      const userPrompt = prevAiText
+        ? `Previous AI message (context): "${prevAiText}"\nUser's reply to check: "${msg.text}"`
+        : `User's sentence to check: "${msg.text}"`;
+
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(this.modelName)}:generateContent?key=${encodeURIComponent(this.apiKey)}`;
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemPrompt }] },
+          contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+          generationConfig: {
+            responseMimeType: "application/json",
+            temperature: 0.3,
+            maxOutputTokens: 350
+          }
+        })
+      });
+
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => null);
+        throw new Error(errJson?.error?.message || `HTTP ${res.status} ${res.statusText}`);
+      }
+
+      const data = await res.json();
+      const candidateText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (!candidateText) {
+        throw new Error('API 未回傳有效內容');
+      }
+
+      const cleaned = candidateText.replace(/^```json/i, '').replace(/^```/i, '').replace(/```$/i, '').trim();
+      const parsed = JSON.parse(cleaned);
+      const validGrammar = !this.isTrivialGrammarIssue(msg.text, parsed) ? parsed : null;
+
+      msg.isCheckingGrammar = false;
+      msg.grammarChecked = true;
+      msg.grammarCollapsed = false;
+      msg.grammar = validGrammar;
+      this.saveChatSession();
+      this.renderMessages(false);
+    } catch (err) {
+      console.error('Grammar check failed:', err);
+      msg.isCheckingGrammar = false;
+      msg.grammarError = err.message || '檢查失敗，請稍後再試';
+      this.renderMessages(false);
+    }
+  }
+
+  // ==================== 訊息畫面渲染 ====================
+
+  renderGrammarCardHtml(m) {
+    if (m.grammarError) {
+      return `
+        <div class="aichat-grammar-card error">
+          <div class="grammar-error-text">⚠️ 糾正失敗：${this.escapeHtml(m.grammarError)}</div>
+        </div>
+      `;
+    }
+
+    if (m.role === 'user') {
+      if (!m.grammarChecked || m.grammarCollapsed) return '';
+      if (m.grammar && m.grammar.improved) {
+        return `
+          <div class="aichat-grammar-card">
+            <div class="grammar-title">💡 英語導師筆記 (Grammar & Polish)</div>
+            ${m.grammar.userOriginal ? `<div class="grammar-orig"><strong>原句：</strong>${this.escapeHtml(m.grammar.userOriginal)}</div>` : ''}
+            <div class="grammar-suggest">
+              <strong>推薦說法：</strong>✨ ${this.escapeHtml(m.grammar.improved)}
+              <button type="button" class="aichat-play-btn aichat-grammar-play-btn" data-text="${this.escapeHtml(m.grammar.improved)}" title="朗讀推薦說法">🔊</button>
+            </div>
+            ${m.grammar.explanationZh ? `<div class="grammar-explain">${this.escapeHtml(m.grammar.explanationZh)}</div>` : ''}
+          </div>
+        `;
+      }
+      return `
+        <div class="aichat-grammar-card perfect">
+          <div class="grammar-perfect-text">✅ 表達很棒！這句文法與用字都很自然。</div>
+        </div>
+      `;
+    }
+
+    // 相容舊版已儲存在 AI 訊息上的 grammar 筆記
+    if (m.grammar && m.grammar.improved) {
+      return `
+        <div class="aichat-grammar-card">
+          <div class="grammar-title">💡 英語導師筆記 (Grammar & Polish)</div>
+          ${m.grammar.userOriginal ? `<div class="grammar-orig"><strong>原句：</strong>${this.escapeHtml(m.grammar.userOriginal)}</div>` : ''}
+          <div class="grammar-suggest"><strong>推薦說法：</strong>✨ ${this.escapeHtml(m.grammar.improved)}</div>
+          ${m.grammar.explanationZh ? `<div class="grammar-explain">${this.escapeHtml(m.grammar.explanationZh)}</div>` : ''}
+        </div>
+      `;
+    }
+
+    return '';
+  }
+
+  renderMessages(scrollToBottom = true) {
     if (!this.els.messageList) return;
 
     this.els.messageList.innerHTML = this.messages.map((m, idx) => {
@@ -1229,30 +1919,28 @@ Core Conversation Rules:
         `;
       }
 
-      let grammarHtml = '';
-      if (m.grammar && m.grammar.improved) {
-        grammarHtml = `
-          <div class="aichat-grammar-card">
-            <div class="grammar-title">💡 英語導師筆記 (Grammar & Polish)</div>
-            ${m.grammar.userOriginal ? `<div class="grammar-orig"><strong>原句：</strong>${this.escapeHtml(m.grammar.userOriginal)}</div>` : ''}
-            <div class="grammar-suggest"><strong>推薦說法：</strong>✨ ${this.escapeHtml(m.grammar.improved)}</div>
-            ${m.grammar.explanationZh ? `<div class="grammar-explain">${this.escapeHtml(m.grammar.explanationZh)}</div>` : ''}
-          </div>
-        `;
-      }
-
+      const grammarHtml = this.renderGrammarCardHtml(m);
       const avatarIcon = isUser ? '👤' : (this.currentTopic === 'npc_mystery' && this.currentNpc ? this.currentNpc.avatar : '🤖');
+
+      let userCorrectBtnLabel = '✍️ 糾正';
+      if (m.isCheckingGrammar) userCorrectBtnLabel = '⏳ 糾正中…';
+      else if (m.grammarChecked) userCorrectBtnLabel = m.grammarCollapsed ? '💡 查看糾正' : '🔼 收合糾正';
 
       return `
         <div class="aichat-msg ${isUser ? 'aichat-msg-user' : 'aichat-msg-model'}">
           <div class="aichat-avatar">${avatarIcon}</div>
           <div class="aichat-bubble-wrapper">
-            <div class="aichat-bubble">
+            <div class="aichat-bubble ${m.isTranscribing ? 'transcribing' : ''}">
               <div class="aichat-text">${this.escapeHtml(m.text)}</div>
               ${!isUser ? `
                 <button type="button" class="aichat-play-btn" data-idx="${idx}" title="朗讀此句">🔊 朗讀</button>
               ` : ''}
             </div>
+            ${isUser && !m.isTranscribing ? `
+              <div class="aichat-user-actions">
+                <button type="button" class="aichat-correct-btn ${m.grammarChecked ? 'checked' : ''}" data-idx="${idx}" ${m.isCheckingGrammar ? 'disabled' : ''}>${userCorrectBtnLabel}</button>
+              </div>
+            ` : ''}
             ${grammarHtml}
           </div>
         </div>
@@ -1261,6 +1949,11 @@ Core Conversation Rules:
 
     this.els.messageList.querySelectorAll('.aichat-play-btn').forEach(btn => {
       btn.addEventListener('click', (e) => {
+        const directText = e.currentTarget.getAttribute('data-text');
+        if (directText) {
+          this.speakText(directText, 'female');
+          return;
+        }
         const idx = Number(e.currentTarget.getAttribute('data-idx'));
         const msg = this.messages[idx];
         if (msg?.text) {
@@ -1269,7 +1962,16 @@ Core Conversation Rules:
       });
     });
 
-    this.els.messageList.scrollTop = this.els.messageList.scrollHeight;
+    this.els.messageList.querySelectorAll('.aichat-correct-btn').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        const idx = Number(e.currentTarget.getAttribute('data-idx'));
+        this.checkMessageGrammar(idx);
+      });
+    });
+
+    if (scrollToBottom) {
+      this.els.messageList.scrollTop = this.els.messageList.scrollHeight;
+    }
   }
 
   speakText(text, gender = null) {

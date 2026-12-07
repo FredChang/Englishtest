@@ -1,8 +1,8 @@
 import { VocabularyService, primaryEnglish, lookupWord, imageUrl } from './vocabulary.js';
 import { lookupPronunciation, speak, playAudio } from './dictionary.js';
-import { SentencesPractice } from './sentences.js?v=2.8.3';
-import { AiChatPractice } from './aichat.js?v=2.8.3';
-import { APP_VERSION } from './version.js?v=2.8.3';
+import { SentencesPractice } from './sentences.js?v=2.9.0';
+import { AiChatPractice } from './aichat.js?v=2.9.0';
+import { APP_VERSION } from './version.js?v=2.9.0';
 
 const vocabulary = new VocabularyService();
 
@@ -68,6 +68,9 @@ function getDirection() {
 }
 
 function showScreen(name, updateHistory = true) {
+  if (name !== 'aichat') {
+    aiChatPractice?.cancelAnyRecording?.();
+  }
   Object.values(screens).forEach((s) => s?.classList.add('hidden'));
   if (screens[name]) {
     screens[name].classList.remove('hidden');
